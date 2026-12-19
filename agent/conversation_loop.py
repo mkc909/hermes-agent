@@ -820,6 +820,37 @@ def run_conversation(
                 agent._safe_print(f"\n⚠️  Iteration budget exhausted ({agent.iteration_budget.used}/{agent.iteration_budget.max_total} iterations used)")
             break
 
+        # Persist a structured pre-exhaustion checkpoint before the 90-iteration
+        # cap is hit so a fresh session can resume without duplicating work (AOPS-41).
+        try:
+            from agent.run_checkpoint import (
+                build_checkpoint as _build_run_checkpoint,
+                default_checkpoint_path as _default_run_checkpoint_path,
+                infer_progress_from_messages as _infer_run_progress,
+                is_checkpoint_saving_enabled as _run_checkpoint_enabled,
+                save_checkpoint as _save_run_checkpoint,
+                should_save_pre_exhaustion_checkpoint as _should_save_run_checkpoint,
+            )
+
+            if (
+                _run_checkpoint_enabled()
+                and agent.session_id
+                and agent.max_iterations >= 10
+                and _should_save_run_checkpoint(api_call_count, agent.max_iterations)
+            ):
+                _cp_completed, _cp_next = _infer_run_progress(messages)
+                _cp_path = getattr(agent, "run_checkpoint_path", None) or _default_run_checkpoint_path(agent.session_id)
+                _cp_obj = _build_run_checkpoint(
+                    session_id=agent.session_id,
+                    completed_steps=_cp_completed,
+                    next_action=_cp_next,
+                    iterations_used=api_call_count,
+                    max_iterations=agent.max_iterations,
+                )
+                _save_run_checkpoint(_cp_path, _cp_obj)
+        except Exception as _cp_err:
+            logger.debug("pre-exhaustion checkpoint save failed: %s", _cp_err)
+
         # Fire step_callback for gateway hooks (agent:step event)
         if agent.step_callback is not None:
             try:
@@ -4347,6 +4378,48 @@ def run_conversation(
                 "— requesting summary..."
             )
         final_response = agent._handle_max_iterations(messages, api_call_count)
+
+        # Ensure a structured checkpoint exists and avoid losing progress when
+        # the summary call fails or returns empty at the iteration cap (AOPS-41).
+        try:
+            from agent.run_checkpoint import (
+                build_checkpoint as _build_run_checkpoint,
+                default_checkpoint_path as _default_run_checkpoint_path,
+                format_exhaustion_handoff_message as _format_handoff_msg,
+                infer_progress_from_messages as _infer_run_progress,
+                is_checkpoint_saving_enabled as _run_checkpoint_enabled,
+                load_checkpoint as _load_run_checkpoint,
+                save_checkpoint as _save_run_checkpoint,
+            )
+
+            if _run_checkpoint_enabled() and agent.session_id:
+                _cp_path = getattr(agent, "run_checkpoint_path", None) or _default_run_checkpoint_path(agent.session_id)
+                _existing_cp = None
+                try:
+                    _existing_cp = _load_run_checkpoint(_cp_path)
+                except Exception:
+                    _existing_cp = None
+                if _existing_cp is not None and _existing_cp.status == "claimed":
+                    _cp_obj = _existing_cp
+                else:
+                    _cp_completed, _cp_next = _infer_run_progress(messages)
+                    _cp_obj = _build_run_checkpoint(
+                        session_id=agent.session_id,
+                        completed_steps=_cp_completed,
+                        next_action=_cp_next,
+                        iterations_used=api_call_count,
+                        max_iterations=agent.max_iterations,
+                    )
+                    _save_run_checkpoint(_cp_path, _cp_obj)
+                _resp_text = (final_response or "").strip()
+                if (
+                    not _resp_text
+                    or _resp_text.startswith("I reached the iteration limit and couldn't generate a summary")
+                    or _resp_text.startswith("I reached the maximum iterations")
+                ):
+                    final_response = _format_handoff_msg(_cp_obj)
+        except Exception as _cp_err:
+            logger.debug("exhaustion checkpoint handoff failed: %s", _cp_err)
 
         # If running as a kanban worker, signal the dispatcher that the
         # worker could not complete (rather than treating it as a
