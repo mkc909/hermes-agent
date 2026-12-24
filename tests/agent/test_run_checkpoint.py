@@ -433,3 +433,238 @@ def test_resume_entrypoint_runs_unfinished_step_once(tmp_path, monkeypatch, caps
     assert "noisy" not in first
     assert second == first
     assert oneshot.run_resume_checkpoint("missing-session") == 1
+
+
+def test_normal_completion_below_limit_marks_checkpoint_completed_not_resumable(tmp_path, monkeypatch):
+    """Case C: normal completion at iteration 87 must not leave a resumable checkpoint."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+    from run_agent import AIAgent
+    from agent.run_checkpoint import complete_saved_checkpoint, default_checkpoint_path
+    from hermes_cli import oneshot
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_RUN_CHECKPOINT_ENABLED", "1")
+    monkeypatch.chdir(tmp_path)
+    _init_temp_git_repo(tmp_path, branch="fix/case-c")
+    cp_path = default_checkpoint_path("sess-normal-87")
+
+    tool_defs = [
+        {
+            "type": "function",
+            "function": {
+                "name": "todo",
+                "description": "synthetic step",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+    ]
+    call_counter = {"n": 0}
+
+    def fake_create(**_kwargs):
+        call_counter["n"] += 1
+        if call_counter["n"] <= 86:
+            tc = SimpleNamespace(
+                id=f"tc-{call_counter['n']}",
+                type="function",
+                function=SimpleNamespace(name="todo", arguments="{}"),
+            )
+            msg = SimpleNamespace(content="", tool_calls=[tc], reasoning=None)
+            return SimpleNamespace(choices=[SimpleNamespace(message=msg, finish_reason="tool_calls")], usage=None)
+        msg = SimpleNamespace(content="ALL DONE.", tool_calls=None, reasoning=None)
+        return SimpleNamespace(choices=[SimpleNamespace(message=msg, finish_reason="stop")], usage=None)
+
+    with (
+        patch("run_agent.get_tool_definitions", return_value=tool_defs),
+        patch("run_agent.check_toolset_requirements", return_value={}),
+        patch("run_agent.OpenAI"),
+        patch("run_agent.handle_function_call", return_value='{"ok": true}'),
+    ):
+        agent = AIAgent(
+            api_key="test-key-1234567890",
+            base_url="https://openrouter.ai/api/v1",
+            quiet_mode=True,
+            skip_context_files=True,
+            skip_memory=True,
+            session_id="sess-normal-87",
+        )
+        agent.run_checkpoint_path = cp_path
+        agent.client = MagicMock()
+        agent.client.chat.completions.create.side_effect = fake_create
+        agent._ensure_primary_openai_client = lambda reason="": agent.client
+
+        result = agent.run_conversation("Finish before limit")
+
+    assert result["completed"] is True
+    assert result["api_calls"] == 87
+    cp = load_checkpoint(cp_path)
+    assert cp.status == "completed"
+    assert cp.iterations_used == 87
+    assert "completed normally before iteration limit" in (cp.result_summary or "")
+
+    claim = claim_resume_checkpoint(cp_path, session_id="fresh-resumer")
+    assert claim.claimed is False
+    assert claim.reason == "already_completed"
+
+    agent_calls: list[str] = []
+    monkeypatch.setattr(oneshot, "_run_agent", lambda prompt, **_kw: agent_calls.append(prompt) or "nope")
+    assert oneshot.run_resume_checkpoint("sess-normal-87") == 0
+    assert agent_calls == []
+
+    # No-op on missing file and never overwrites a claimed checkpoint.
+    assert complete_saved_checkpoint(tmp_path / "missing.json", "s") is None
+    claimed_path = tmp_path / "claimed.json"
+    save_checkpoint(
+        claimed_path,
+        build_checkpoint(
+            session_id="s-claimed",
+            completed_steps=[],
+            next_action="step",
+            iterations_used=88,
+            branch="main",
+            revision="b" * 40,
+        ),
+    )
+    claim_resume_checkpoint(claimed_path, session_id="owner")
+    after = complete_saved_checkpoint(claimed_path, "s-claimed", iterations_used=89)
+    assert after is not None and after.status == "claimed"
+
+
+def test_claimed_checkpoint_blocks_original_session_and_prevents_overwrite(tmp_path, monkeypatch):
+    """Case D: a claimed checkpoint blocks the original session and cannot revert to saved."""
+    from unittest.mock import MagicMock, patch
+    from run_agent import AIAgent
+    from agent.run_checkpoint import default_checkpoint_path, save_checkpoint_if_unclaimed
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_RUN_CHECKPOINT_ENABLED", "1")
+    cp_path = default_checkpoint_path("sess-claimed-orig")
+
+    base_cp = build_checkpoint(
+        session_id="sess-claimed-orig",
+        completed_steps=["Completed tool step: todo"],
+        next_action="Verify saved changes",
+        iterations_used=90,
+        branch="fix/case-d",
+        revision="c" * 40,
+    )
+    save_checkpoint(cp_path, base_cp)
+    claim = claim_resume_checkpoint(cp_path, session_id="resume-crashed")
+    assert claim.claimed is True
+
+    # save_checkpoint_if_unclaimed must not overwrite claimed or completed checkpoints.
+    assert save_checkpoint_if_unclaimed(cp_path, base_cp) is False
+    assert load_checkpoint(cp_path).status == "claimed"
+    assert load_checkpoint(cp_path).claimed_by_session == "resume-crashed"
+
+    with (
+        patch("run_agent.get_tool_definitions", return_value=[]),
+        patch("run_agent.check_toolset_requirements", return_value={}),
+        patch("run_agent.OpenAI"),
+    ):
+        agent = AIAgent(
+            api_key="test-key-1234567890",
+            base_url="https://openrouter.ai/api/v1",
+            quiet_mode=True,
+            skip_context_files=True,
+            skip_memory=True,
+            session_id="sess-claimed-orig",
+        )
+        agent.run_checkpoint_path = cp_path
+        agent.client = MagicMock()
+        agent._ensure_primary_openai_client = lambda reason="": agent.client
+
+        result = agent.run_conversation("continue")
+
+    assert result["completed"] is False
+    assert result["failed"] is True
+    assert result["error"] == "checkpoint_claimed"
+    assert agent.client.chat.completions.create.call_count == 0
+    reloaded = load_checkpoint(cp_path)
+    assert reloaded.status == "claimed"
+    assert reloaded.claimed_by_session == "resume-crashed"
+
+    complete_resume_checkpoint(cp_path, session_id="resume-crashed", outcome="Done.")
+    assert save_checkpoint_if_unclaimed(cp_path, base_cp) is False
+    assert load_checkpoint(cp_path).status == "completed"
+
+
+def test_exhausted_http500_leaves_checkpoint_claimed_and_fails_closed(tmp_path, monkeypatch, capsys):
+    """Case E: exhausted retries returning failed=True must raise and leave checkpoint claimed."""
+    import sys
+    from types import SimpleNamespace
+    from agent.run_checkpoint import default_checkpoint_path
+    from hermes_cli import oneshot
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    cp_path = default_checkpoint_path("sess-500")
+    save_checkpoint(
+        cp_path,
+        build_checkpoint(
+            session_id="sess-500",
+            completed_steps=["Completed tool step: todo"],
+            next_action="Finish step",
+            iterations_used=90,
+            branch="fix/case-e",
+            revision="d" * 40,
+        ),
+    )
+
+    class FakeAgent:
+        def __init__(self, **_kwargs):
+            pass
+
+        def run_conversation(self, _prompt):
+            return {
+                "final_response": "API call failed after 3 retries: HTTP 500: stub 500",
+                "completed": False,
+                "failed": True,
+                "error": "HTTP 500: stub 500",
+            }
+
+        def chat(self, _prompt):
+            return "API call failed after 3 retries: HTTP 500: stub 500"
+
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: {"model": {"provider": "custom", "default": "stub"}})
+    monkeypatch.setattr(
+        "hermes_cli.runtime_provider.resolve_runtime_provider",
+        lambda **_kw: {"api_key": "stub", "base_url": "http://127.0.0.1:9999/v1", "provider": "custom"},
+    )
+    monkeypatch.setattr("hermes_cli.tools_config._get_platform_tools", lambda _cfg, _plat: [])
+    monkeypatch.setitem(sys.modules, "run_agent", SimpleNamespace(AIAgent=FakeAgent))
+    monkeypatch.setattr(oneshot, "_create_session_db_for_oneshot", lambda: None)
+
+    assert oneshot.run_resume_checkpoint("sess-500") == 1
+    err = capsys.readouterr().err
+    assert "HTTP 500: stub 500" in err
+    assert load_checkpoint(cp_path).status == "claimed"
+
+    # Subsequent resume skips without re-running.
+    assert oneshot.run_resume_checkpoint("sess-500") == 0
+    out = capsys.readouterr().out
+    assert "already_claimed" in out
+    assert load_checkpoint(cp_path).status == "claimed"
+
+
+def test_strip_shell_output_removes_unterminated_fences_and_ls_output():
+    """Case F: unterminated fences and raw ls listings must never leak into summaries."""
+    noisy = (
+        "Ran it.\n"
+        "total 48\n"
+        "drwxr-xr-x 2 mike mike 4096 .env\n"
+        "-rw-r--r-- 1 user group 128 secret.txt\n"
+        "```\n"
+        "secret-looking unterminated block"
+    )
+    cleaned = strip_shell_output(noisy, max_chars=240)
+    assert cleaned == "Ran it."
+    assert "total 48" not in cleaned
+    assert "drwxr-xr-x" not in cleaned
+    assert ".env" not in cleaned
+    assert "secret.txt" not in cleaned
+    assert "```" not in cleaned
+    assert "secret-looking" not in cleaned
+
+    # Closed fence followed by valid prose followed by unterminated fence.
+    mixed = "Start.\n```bash\necho hi\n```\nMiddle.\n```\nleaked tail"
+    assert strip_shell_output(mixed, max_chars=240) == "Start. Middle."

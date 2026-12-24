@@ -255,7 +255,12 @@ def run_resume_checkpoint(
         )
         with open(os.devnull, "w", encoding="utf-8") as devnull:
             with redirect_stdout(devnull), redirect_stderr(devnull):
-                response = _run_agent(prompt, model=model, provider=provider)
+                response = _run_agent(
+                    prompt,
+                    model=model,
+                    provider=provider,
+                    raise_on_failure=True,
+                )
         if not response.strip():
             raise RuntimeError("no final response was produced")
         return response
@@ -291,6 +296,7 @@ def _run_agent(
     provider: Optional[str] = None,
     toolsets: object = None,
     use_config_toolsets: bool = True,
+    raise_on_failure: bool = False,
 ) -> str:
     """Build an AIAgent exactly like a normal CLI chat turn would, then
     run a single conversation.  Returns the final response string."""
@@ -407,6 +413,18 @@ def _run_agent(
     agent.stream_delta_callback = None
     agent.tool_gen_callback = None
 
+    if raise_on_failure:
+        result = agent.run_conversation(prompt)
+        if not isinstance(result, dict):
+            return result or ""
+        if result.get("failed") or result.get("interrupted") or result.get("completed") is False:
+            err = (
+                result.get("error")
+                or result.get("final_response")
+                or "agent run did not complete"
+            )
+            raise RuntimeError(str(err))
+        return result.get("final_response") or ""
     return agent.chat(prompt) or ""
 
 
