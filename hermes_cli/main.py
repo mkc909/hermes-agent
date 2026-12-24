@@ -1703,6 +1703,17 @@ def _pin_kanban_board_env() -> None:
 
 def cmd_chat(args):
     """Run interactive chat CLI."""
+    if getattr(args, "resume_checkpoint", None):
+        from hermes_cli.oneshot import run_resume_checkpoint
+
+        sys.exit(
+            run_resume_checkpoint(
+                args.resume_checkpoint,
+                model=getattr(args, "model", None),
+                provider=getattr(args, "provider", None),
+            )
+        )
+
     use_tui = getattr(args, "tui", False) or os.environ.get("HERMES_TUI") == "1"
 
     # Resolve --continue into --resume with the latest session or by name

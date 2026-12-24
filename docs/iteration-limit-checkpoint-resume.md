@@ -1,5 +1,7 @@
 # Iteration-Limit Checkpoint and Deduplicated Resume
 
+Resume from a fresh session with `hermes chat --resume-checkpoint SESSION_ID`.
+
 ## Scope
 
 This documents the recovery contract for Hermes runs hitting the existing 90-iteration limit (`AOPS-41`).

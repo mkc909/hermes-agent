@@ -282,6 +282,11 @@ def build_top_level_parser():
         help="Quiet mode for programmatic use: suppress banner, spinner, and tool previews. Only output the final response and session info.",
     )
     chat_parser.add_argument(
+        "--resume-checkpoint",
+        metavar="SESSION_ID",
+        help="Run the unfinished step of a run that hit the iteration limit, once",
+    )
+    chat_parser.add_argument(
         "--resume",
         "-r",
         metavar="SESSION_ID",

@@ -394,3 +394,42 @@ def test_pre_exhaustion_checkpoint_and_fresh_resume_in_conversation_loop(tmp_pat
     assert "pytest" not in posted1
     assert "Command exited with code" not in posted1
     assert posted2 == posted1
+
+
+def test_resume_entrypoint_runs_unfinished_step_once(tmp_path, monkeypatch, capsys):
+    from agent.run_checkpoint import default_checkpoint_path
+    from hermes_cli import oneshot
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    save_checkpoint(
+        default_checkpoint_path("old-session"),
+        build_checkpoint(
+            session_id="old-session",
+            completed_steps=["Completed tool step: audit_step"],
+            next_action="Resume pending tool step: verify",
+            iterations_used=90,
+            branch="fix/x",
+            revision="a" * 40,
+        ),
+    )
+    prompts: list[str] = []
+
+    def fake_run_agent(prompt, **_kwargs):
+        prompts.append(prompt)
+        print("$ noisy shell output")
+        return "Verification passed."
+
+    monkeypatch.setattr(oneshot, "_run_agent", fake_run_agent)
+
+    assert oneshot.run_resume_checkpoint("old-session") == 0
+    first = capsys.readouterr().out
+    assert oneshot.run_resume_checkpoint("old-session") == 0
+    second = capsys.readouterr().out
+
+    assert len(prompts) == 1
+    assert "Resume pending tool step: verify" in prompts[0]
+    assert "old-session" in prompts[0]
+    assert "Verification passed." in first
+    assert "noisy" not in first
+    assert second == first
+    assert oneshot.run_resume_checkpoint("missing-session") == 1
