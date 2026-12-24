@@ -668,3 +668,295 @@ def test_strip_shell_output_removes_unterminated_fences_and_ls_output():
     # Closed fence followed by valid prose followed by unterminated fence.
     mixed = "Start.\n```bash\necho hi\n```\nMiddle.\n```\nleaked tail"
     assert strip_shell_output(mixed, max_chars=240) == "Start. Middle."
+
+
+def test_second_exhaustion_after_normal_completion_saves_new_checkpoint_and_resumes_once(
+    tmp_path, monkeypatch, capsys
+):
+    """Case G: normal completion near limit must not permanently disable later checkpoints."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+    from run_agent import AIAgent
+    from agent.run_checkpoint import default_checkpoint_path
+    from hermes_cli import oneshot
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_RUN_CHECKPOINT_ENABLED", "1")
+    monkeypatch.chdir(tmp_path)
+    _init_temp_git_repo(tmp_path, branch="fix/case-g")
+    cp_path = default_checkpoint_path("sess-case-g")
+
+    tool_defs = [
+        {
+            "type": "function",
+            "function": {
+                "name": "step_g",
+                "description": "synthetic step",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+    ]
+
+    def make_create(tool_calls_before_stop: int):
+        counter = {"n": 0}
+
+        def fake_create(**_kwargs):
+            counter["n"] += 1
+            if counter["n"] <= tool_calls_before_stop:
+                tc = SimpleNamespace(
+                    id=f"tc-{counter['n']}",
+                    type="function",
+                    function=SimpleNamespace(name="step_g", arguments="{}"),
+                )
+                msg = SimpleNamespace(content="", tool_calls=[tc], reasoning=None)
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=msg, finish_reason="tool_calls")],
+                    usage=None,
+                )
+            content = "TURN DONE." if tool_calls_before_stop < 20 else ""
+            msg = SimpleNamespace(content=content, tool_calls=None, reasoning=None)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=msg, finish_reason="stop")],
+                usage=None,
+            )
+
+        return fake_create
+
+    with (
+        patch("run_agent.get_tool_definitions", return_value=tool_defs),
+        patch("run_agent.check_toolset_requirements", return_value={}),
+        patch("run_agent.OpenAI"),
+        patch("run_agent.handle_function_call", return_value='{"ok": true}'),
+    ):
+        agent = AIAgent(
+            api_key="test-key-1234567890",
+            base_url="https://openrouter.ai/api/v1",
+            quiet_mode=True,
+            skip_context_files=True,
+            skip_memory=True,
+            max_iterations=20,
+            session_id="sess-case-g",
+        )
+        agent.run_checkpoint_path = cp_path
+        agent.client = MagicMock()
+        agent._ensure_primary_openai_client = lambda reason="": agent.client
+
+        # Turn 1 completes just below the 20-iteration cap (17/20).
+        agent.client.chat.completions.create.side_effect = make_create(16)
+        r1 = agent.run_conversation("Turn 1")
+        assert r1["completed"] is True
+        assert r1["api_calls"] == 17
+        cp1 = load_checkpoint(cp_path)
+        assert cp1.status == "completed"
+        assert "completed normally before iteration limit" in (cp1.result_summary or "")
+
+        # Turn 2 in the same session exhausts all 20 iterations.
+        agent.client.chat.completions.create.side_effect = make_create(20)
+        r2 = agent.run_conversation("Turn 2", conversation_history=r1["messages"])
+        assert r2["completed"] is False
+        assert r2["api_calls"] == 20
+
+    cp2 = load_checkpoint(cp_path)
+    assert cp2.status == "saved"
+    assert cp2.iterations_used == 20
+    assert cp2.checkpoint_id != cp1.checkpoint_id
+
+    resume_calls: list[str] = []
+    monkeypatch.setattr(
+        oneshot,
+        "_run_agent",
+        lambda prompt, **_kw: resume_calls.append(prompt) or "Turn 2 resumed cleanly.",
+    )
+    capsys.readouterr()
+    assert oneshot.run_resume_checkpoint("sess-case-g") == 0
+    first_out = capsys.readouterr().out
+    assert oneshot.run_resume_checkpoint("sess-case-g") == 0
+    second_out = capsys.readouterr().out
+
+    assert len(resume_calls) == 1
+    assert "Turn 2 resumed cleanly." in first_out
+    assert second_out == first_out
+    assert load_checkpoint(cp_path).status == "completed"
+
+
+def test_second_exhaustion_after_resume_completed_saves_new_checkpoint_and_resumes_once(
+    tmp_path, monkeypatch, capsys
+):
+    """Case H: completing a checkpoint via resume must not block a later exhaustion checkpoint."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+    from run_agent import AIAgent
+    from agent.run_checkpoint import default_checkpoint_path
+    from hermes_cli import oneshot
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_RUN_CHECKPOINT_ENABLED", "1")
+    monkeypatch.chdir(tmp_path)
+    _init_temp_git_repo(tmp_path, branch="fix/case-h")
+    cp_path = default_checkpoint_path("sess-case-h")
+
+    tool_defs = [
+        {
+            "type": "function",
+            "function": {
+                "name": "step_h",
+                "description": "synthetic step",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+    ]
+
+    def make_exhausting_create():
+        counter = {"n": 0}
+
+        def fake_create(**_kwargs):
+            counter["n"] += 1
+            if counter["n"] <= 20:
+                tc = SimpleNamespace(
+                    id=f"tc-{counter['n']}",
+                    type="function",
+                    function=SimpleNamespace(name="step_h", arguments="{}"),
+                )
+                msg = SimpleNamespace(content="", tool_calls=[tc], reasoning=None)
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=msg, finish_reason="tool_calls")],
+                    usage=None,
+                )
+            msg = SimpleNamespace(content="", tool_calls=None, reasoning=None)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=msg, finish_reason="stop")],
+                usage=None,
+            )
+
+        return fake_create
+
+    resume_calls: list[str] = []
+    monkeypatch.setattr(
+        oneshot,
+        "_run_agent",
+        lambda prompt, **_kw: resume_calls.append(prompt) or f"Resumed run #{len(resume_calls)}.",
+    )
+
+    with (
+        patch("run_agent.get_tool_definitions", return_value=tool_defs),
+        patch("run_agent.check_toolset_requirements", return_value={}),
+        patch("run_agent.OpenAI"),
+        patch("run_agent.handle_function_call", return_value='{"ok": true}'),
+    ):
+        agent = AIAgent(
+            api_key="test-key-1234567890",
+            base_url="https://openrouter.ai/api/v1",
+            quiet_mode=True,
+            skip_context_files=True,
+            skip_memory=True,
+            max_iterations=20,
+            session_id="sess-case-h",
+        )
+        agent.run_checkpoint_path = cp_path
+        agent.client = MagicMock()
+        agent._ensure_primary_openai_client = lambda reason="": agent.client
+
+        # Turn 1 exhausts and is completed by --resume-checkpoint.
+        agent.client.chat.completions.create.side_effect = make_exhausting_create()
+        r1 = agent.run_conversation("Turn 1")
+        assert r1["completed"] is False
+        cp1 = load_checkpoint(cp_path)
+        assert cp1.status == "saved"
+        assert oneshot.run_resume_checkpoint("sess-case-h") == 0
+        capsys.readouterr()
+        assert load_checkpoint(cp_path).status == "completed"
+        assert len(resume_calls) == 1
+
+        # Turn 2 in the same session exhausts again and must save a new checkpoint.
+        agent.client.chat.completions.create.side_effect = make_exhausting_create()
+        r2 = agent.run_conversation("Turn 2", conversation_history=r1["messages"])
+        assert r2["completed"] is False
+
+    cp2 = load_checkpoint(cp_path)
+    assert cp2.status == "saved"
+    assert cp2.iterations_used == 20
+    assert cp2.checkpoint_id != cp1.checkpoint_id
+
+    capsys.readouterr()
+    assert oneshot.run_resume_checkpoint("sess-case-h") == 0
+    first_out = capsys.readouterr().out
+    assert oneshot.run_resume_checkpoint("sess-case-h") == 0
+    second_out = capsys.readouterr().out
+
+    assert len(resume_calls) == 2
+    assert "Resumed run #2." in first_out
+    assert second_out == first_out
+    assert load_checkpoint(cp_path).status == "completed"
+
+
+def test_claimed_checkpoint_blocks_before_preflight_compression(tmp_path, monkeypatch):
+    """Case I: claimed guard must run before preflight compression rotates session_id."""
+    from unittest.mock import MagicMock, patch
+    from run_agent import AIAgent
+    from agent.run_checkpoint import default_checkpoint_path
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_RUN_CHECKPOINT_ENABLED", "1")
+    cp_path = default_checkpoint_path("sess-case-i")
+
+    save_checkpoint(
+        cp_path,
+        build_checkpoint(
+            session_id="sess-case-i",
+            completed_steps=["Completed tool step: todo"],
+            next_action="Finish step",
+            iterations_used=90,
+            branch="fix/case-i",
+            revision="e" * 40,
+        ),
+    )
+    assert claim_resume_checkpoint(cp_path, session_id="resume-active").claimed is True
+
+    history = [
+        {"role": "user" if i % 2 == 0 else "assistant", "content": "x" * 2000}
+        for i in range(40)
+    ]
+    tool_mock = MagicMock(return_value='{"ok": true}')
+
+    with (
+        patch("run_agent.get_tool_definitions", return_value=[]),
+        patch("run_agent.check_toolset_requirements", return_value={}),
+        patch("run_agent.OpenAI"),
+        patch("run_agent.handle_function_call", tool_mock),
+    ):
+        agent = AIAgent(
+            api_key="test-key-1234567890",
+            base_url="https://openrouter.ai/api/v1",
+            quiet_mode=True,
+            skip_context_files=True,
+            skip_memory=True,
+            session_id="sess-case-i",
+        )
+        agent.run_checkpoint_path = cp_path
+        agent.compression_enabled = True
+        agent.client = MagicMock()
+        agent._ensure_primary_openai_client = lambda reason="": agent.client
+        agent.context_compressor.should_compress = lambda _tokens: True
+
+        compress_calls = {"n": 0}
+
+        def fake_compress(msgs, sys_msg, **_kw):
+            compress_calls["n"] += 1
+            agent.session_id = "rotated-session-id"
+            return msgs[:4], sys_msg or ""
+
+        agent._compress_context = fake_compress
+
+        result = agent.run_conversation("continue with huge history", conversation_history=history)
+
+    assert result["completed"] is False
+    assert result["failed"] is True
+    assert result["error"] == "checkpoint_claimed"
+    assert result["api_calls"] == 0
+    assert compress_calls["n"] == 0
+    assert agent.session_id == "sess-case-i"
+    assert agent.client.chat.completions.create.call_count == 0
+    assert tool_mock.call_count == 0
+    reloaded = load_checkpoint(cp_path)
+    assert reloaded.status == "claimed"
+    assert reloaded.claimed_by_session == "resume-active"

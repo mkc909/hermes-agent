@@ -380,6 +380,50 @@ def run_conversation(
     # Installed once, transparent when streams are healthy, prevents crash on write.
     _install_safe_stdio()
 
+    # Capture entry session_id and assign a per-turn checkpoint id before any
+    # preflight compression can rotate agent.session_id (AOPS-41).
+    _entry_session_id = agent.session_id
+    _checkpoint_turn_id = uuid.uuid4().hex[:12]
+
+    # Fail closed if this session already has a claimed resume checkpoint so
+    # continuing the original session cannot compress, rotate session_id,
+    # re-execute past the claimed step, or overwrite the claim (AOPS-41).
+    try:
+        from pathlib import Path as _Path
+        from agent.run_checkpoint import (
+            default_checkpoint_path as _default_run_checkpoint_path,
+            load_checkpoint as _load_run_checkpoint,
+        )
+
+        if _entry_session_id:
+            _cp_path = _Path(
+                getattr(agent, "run_checkpoint_path", None)
+                or _default_run_checkpoint_path(_entry_session_id)
+            )
+            if _cp_path.exists():
+                _existing_cp = _load_run_checkpoint(_cp_path)
+                if (
+                    _existing_cp.status == "claimed"
+                    and _existing_cp.claimed_by_session != _entry_session_id
+                ):
+                    _claimed_by = _existing_cp.claimed_by_session or "another session"
+                    _msg = (
+                        f"Session {_entry_session_id} has a claimed resume checkpoint "
+                        f"({_existing_cp.checkpoint_id}, claimed by {_claimed_by}); "
+                        "refusing to re-execute."
+                    )
+                    logger.warning(_msg)
+                    return {
+                        "final_response": _msg,
+                        "messages": list(conversation_history) if conversation_history else [],
+                        "api_calls": 0,
+                        "completed": False,
+                        "failed": True,
+                        "error": "checkpoint_claimed",
+                    }
+    except Exception as _cp_err:
+        logger.debug("claimed checkpoint guard failed: %s", _cp_err)
+
     agent._ensure_db_session()
 
     # Tell auxiliary_client what the live main provider/model are for
@@ -779,45 +823,6 @@ def run_conversation(
         except Exception:
             pass
 
-    # Fail closed if this session already has a claimed resume checkpoint so
-    # continuing the original session cannot re-execute past the claimed step
-    # or overwrite the claim (AOPS-41).
-    try:
-        from pathlib import Path as _Path
-        from agent.run_checkpoint import (
-            default_checkpoint_path as _default_run_checkpoint_path,
-            load_checkpoint as _load_run_checkpoint,
-        )
-
-        if agent.session_id:
-            _cp_path = _Path(
-                getattr(agent, "run_checkpoint_path", None)
-                or _default_run_checkpoint_path(agent.session_id)
-            )
-            if _cp_path.exists():
-                _existing_cp = _load_run_checkpoint(_cp_path)
-                if (
-                    _existing_cp.status == "claimed"
-                    and _existing_cp.claimed_by_session != agent.session_id
-                ):
-                    _claimed_by = _existing_cp.claimed_by_session or "another session"
-                    _msg = (
-                        f"Session {agent.session_id} has a claimed resume checkpoint "
-                        f"({_existing_cp.checkpoint_id}, claimed by {_claimed_by}); "
-                        "refusing to re-execute."
-                    )
-                    logger.warning(_msg)
-                    return {
-                        "final_response": _msg,
-                        "messages": messages,
-                        "api_calls": api_call_count,
-                        "completed": False,
-                        "failed": True,
-                        "error": "checkpoint_claimed",
-                    }
-    except Exception as _cp_err:
-        logger.debug("claimed checkpoint guard failed: %s", _cp_err)
-
     # Optional opt-in runtime: if api_mode == codex_app_server, hand the
     # turn to the codex app-server subprocess (terminal/file ops/patching
     # all run inside Codex). Default Hermes path is bypassed entirely.
@@ -885,6 +890,7 @@ def run_conversation(
                     next_action=_cp_next,
                     iterations_used=api_call_count,
                     max_iterations=agent.max_iterations,
+                    turn_id=_checkpoint_turn_id,
                 )
                 _save_run_checkpoint_if_unclaimed(_cp_path, _cp_obj)
         except Exception as _cp_err:
@@ -4433,23 +4439,20 @@ def run_conversation(
 
             if _run_checkpoint_enabled() and agent.session_id:
                 _cp_path = getattr(agent, "run_checkpoint_path", None) or _default_run_checkpoint_path(agent.session_id)
-                _existing_cp = None
-                try:
-                    _existing_cp = _load_run_checkpoint(_cp_path)
-                except Exception:
-                    _existing_cp = None
-                if _existing_cp is not None and _existing_cp.status in {"claimed", "completed"}:
-                    _cp_obj = _existing_cp
-                else:
-                    _cp_completed, _cp_next = _infer_run_progress(messages)
-                    _cp_obj = _build_run_checkpoint(
-                        session_id=agent.session_id,
-                        completed_steps=_cp_completed,
-                        next_action=_cp_next,
-                        iterations_used=api_call_count,
-                        max_iterations=agent.max_iterations,
-                    )
-                    _save_run_checkpoint_if_unclaimed(_cp_path, _cp_obj)
+                _cp_completed, _cp_next = _infer_run_progress(messages)
+                _cp_obj = _build_run_checkpoint(
+                    session_id=agent.session_id,
+                    completed_steps=_cp_completed,
+                    next_action=_cp_next,
+                    iterations_used=api_call_count,
+                    max_iterations=agent.max_iterations,
+                    turn_id=_checkpoint_turn_id,
+                )
+                if not _save_run_checkpoint_if_unclaimed(_cp_path, _cp_obj):
+                    try:
+                        _cp_obj = _load_run_checkpoint(_cp_path)
+                    except Exception:
+                        pass
                 _resp_text = (final_response or "").strip()
                 if (
                     not _resp_text

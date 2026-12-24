@@ -108,9 +108,17 @@ def _dedupe_steps(steps: list[str] | tuple[str, ...]) -> tuple[str, ...]:
     return tuple(ordered)
 
 
-def make_checkpoint_id(session_id: str, branch: str, revision: str) -> str:
+def make_checkpoint_id(
+    session_id: str,
+    branch: str,
+    revision: str,
+    turn_id: str | None = None,
+) -> str:
     """Build a stable, filesystem-safe checkpoint identifier."""
-    digest = hashlib.sha256(f"{session_id}|{branch}|{revision}".encode("utf-8")).hexdigest()[:12]
+    parts = [session_id, branch, revision]
+    if turn_id:
+        parts.append(str(turn_id))
+    digest = hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:12]
     safe_session = re.sub(r"[^A-Za-z0-9_.-]+", "-", (session_id or "session").strip()).strip("-")[:32]
     return f"{safe_session or 'session'}-{digest}"
 
@@ -277,6 +285,7 @@ def build_checkpoint(
     revision: str | None = None,
     workdir: Path | str | None = None,
     proof_time: str | None = None,
+    turn_id: str | None = None,
 ) -> RunCheckpoint:
     """Create a validated, sanitized checkpoint snapshot."""
     detected_branch, detected_revision = capture_git_context(workdir)
@@ -286,7 +295,7 @@ def build_checkpoint(
     final_proof_time = (proof_time or _utc_now_iso()).strip()
     final_session = (session_id or "unknown-session").strip()
     return RunCheckpoint(
-        checkpoint_id=make_checkpoint_id(final_session, final_branch, final_revision),
+        checkpoint_id=make_checkpoint_id(final_session, final_branch, final_revision, turn_id=turn_id),
         session_id=final_session,
         branch=final_branch,
         revision=final_revision,
@@ -400,12 +409,17 @@ def save_checkpoint(checkpoint_path: Path | str, checkpoint: RunCheckpoint) -> P
 
 
 def save_checkpoint_if_unclaimed(checkpoint_path: Path | str, checkpoint: RunCheckpoint) -> bool:
-    """Save a checkpoint under lock unless an existing one is claimed or completed."""
+    """Save a checkpoint under lock unless an existing one is claimed or the same turn completed."""
     path = Path(checkpoint_path)
     with _checkpoint_lock(path):
         if path.exists():
             existing = load_checkpoint(path)
-            if existing.status in {"claimed", "completed"}:
+            if existing.status == "claimed":
+                return False
+            if (
+                existing.status == "completed"
+                and existing.checkpoint_id == checkpoint.checkpoint_id
+            ):
                 return False
         _atomic_write_json(path, checkpoint.to_dict())
         return True
