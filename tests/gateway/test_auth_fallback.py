@@ -113,3 +113,22 @@ class TestResolveRuntimeAgentKwargsAuthFallback:
         assert calls == ["openrouter", "nous"]
         assert result["provider"] == "nous"
         assert result["model"] == "Hermes-4"
+
+    def test_unknown_provider_fails_closed(self, tmp_path, monkeypatch):
+        """A provider that is not wired must never reroute to a fallback (AOPS-39)."""
+        from hermes_cli.auth import AuthError
+
+        (tmp_path / "config.yaml").write_text(
+            "fallback_providers:\n  - provider: openrouter\n    model: x/y\n"
+        )
+        monkeypatch.setattr("gateway.run._hermes_home", tmp_path)
+
+        with patch(
+            "hermes_cli.runtime_provider.resolve_runtime_provider",
+            side_effect=AuthError("Unknown provider 'antigravity'.", code="invalid_provider"),
+        ) as resolve:
+            from gateway.run import _resolve_runtime_agent_kwargs
+            with pytest.raises(RuntimeError):
+                _resolve_runtime_agent_kwargs()
+
+        assert resolve.call_count == 1

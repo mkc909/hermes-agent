@@ -24,6 +24,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from typing import Optional
 
@@ -226,6 +227,53 @@ def run_oneshot(
     return 0
 
 
+def run_resume_checkpoint(
+    session_id: str,
+    model: Optional[str] = None,
+    provider: Optional[str] = None,
+) -> int:
+    """Run a saved checkpoint's unfinished step in a fresh session, at most once.
+
+    A failed step stays claimed, so a partly applied step is never repeated
+    without someone looking at it.
+    """
+    from agent.run_checkpoint import default_checkpoint_path, run_once_from_checkpoint
+
+    path = default_checkpoint_path(session_id)
+    if not path.exists():
+        sys.stderr.write(f"No run checkpoint for session {session_id}.\n")
+        return 1
+
+    def execute(cp) -> str:
+        prompt = (
+            f"Session {cp.session_id} hit its iteration limit. Do only its unfinished step, "
+            "once. Use session_search to recover the task if needed.\n"
+            f"Branch: {cp.branch}\nRevision: {cp.revision}\n"
+            f"Already done: {', '.join(cp.completed_steps) or 'none recorded'}\n"
+            f"Unfinished step: {cp.next_action}\n"
+            "Reply with a short result and no shell output."
+        )
+        with open(os.devnull, "w", encoding="utf-8") as devnull:
+            with redirect_stdout(devnull), redirect_stderr(devnull):
+                response = _run_agent(
+                    prompt,
+                    model=model,
+                    provider=provider,
+                    raise_on_failure=True,
+                )
+        if not response.strip():
+            raise RuntimeError("no final response was produced")
+        return response
+
+    try:
+        _, summary, _ = run_once_from_checkpoint(path, f"resume-{uuid.uuid4().hex[:12]}", execute)
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"Resume failed, checkpoint left claimed at {path}: {exc}\n")
+        return 1
+    print(summary)
+    return 0
+
+
 def _create_session_db_for_oneshot():
     """Best-effort SessionDB for ``hermes -z`` / oneshot mode.
 
@@ -248,6 +296,7 @@ def _run_agent(
     provider: Optional[str] = None,
     toolsets: object = None,
     use_config_toolsets: bool = True,
+    raise_on_failure: bool = False,
 ) -> str:
     """Build an AIAgent exactly like a normal CLI chat turn would, then
     run a single conversation.  Returns the final response string."""
@@ -364,6 +413,18 @@ def _run_agent(
     agent.stream_delta_callback = None
     agent.tool_gen_callback = None
 
+    if raise_on_failure:
+        result = agent.run_conversation(prompt)
+        if not isinstance(result, dict):
+            return result or ""
+        if result.get("failed") or result.get("interrupted") or result.get("completed") is False:
+            err = (
+                result.get("error")
+                or result.get("final_response")
+                or "agent run did not complete"
+            )
+            raise RuntimeError(str(err))
+        return result.get("final_response") or ""
     return agent.chat(prompt) or ""
 
 

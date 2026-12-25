@@ -35,12 +35,15 @@ _LOCK_TIMEOUT_SECONDS = 5.0
 _LOCK_POLL_SECONDS = 0.02
 
 _FENCED_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
+_UNTERMINATED_FENCE_RE = re.compile(r"```.*$", re.DOTALL)
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _SHELL_LINE_RE = re.compile(
     r"^\s*(?:"
     r"\$\s+|"
     r"PS\s+[A-Za-z]:\\[^>]*>\s*|"
     r"[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+:[^$#]*[$#]\s*|"
+    r"total\s+\d+\s*$|"
+    r"[-dlcbps][rwxstST-]{9}[.@+]?\s+\d+\s+\S+\s+\S+\s+|"
     r"Command exited with code\b|"
     r"STDOUT:|STDERR:|"
     r"Traceback \(most recent call last\):|"
@@ -70,6 +73,7 @@ def strip_shell_output(text: str, max_chars: int = 400) -> str:
     if not text:
         return ""
     cleaned = _FENCED_BLOCK_RE.sub(" ", str(text))
+    cleaned = _UNTERMINATED_FENCE_RE.sub(" ", cleaned)
     cleaned = _ANSI_ESCAPE_RE.sub("", cleaned)
     kept_lines: list[str] = []
     for line in cleaned.splitlines():
@@ -104,9 +108,17 @@ def _dedupe_steps(steps: list[str] | tuple[str, ...]) -> tuple[str, ...]:
     return tuple(ordered)
 
 
-def make_checkpoint_id(session_id: str, branch: str, revision: str) -> str:
+def make_checkpoint_id(
+    session_id: str,
+    branch: str,
+    revision: str,
+    turn_id: str | None = None,
+) -> str:
     """Build a stable, filesystem-safe checkpoint identifier."""
-    digest = hashlib.sha256(f"{session_id}|{branch}|{revision}".encode("utf-8")).hexdigest()[:12]
+    parts = [session_id, branch, revision]
+    if turn_id:
+        parts.append(str(turn_id))
+    digest = hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:12]
     safe_session = re.sub(r"[^A-Za-z0-9_.-]+", "-", (session_id or "session").strip()).strip("-")[:32]
     return f"{safe_session or 'session'}-{digest}"
 
@@ -273,6 +285,7 @@ def build_checkpoint(
     revision: str | None = None,
     workdir: Path | str | None = None,
     proof_time: str | None = None,
+    turn_id: str | None = None,
 ) -> RunCheckpoint:
     """Create a validated, sanitized checkpoint snapshot."""
     detected_branch, detected_revision = capture_git_context(workdir)
@@ -282,7 +295,7 @@ def build_checkpoint(
     final_proof_time = (proof_time or _utc_now_iso()).strip()
     final_session = (session_id or "unknown-session").strip()
     return RunCheckpoint(
-        checkpoint_id=make_checkpoint_id(final_session, final_branch, final_revision),
+        checkpoint_id=make_checkpoint_id(final_session, final_branch, final_revision, turn_id=turn_id),
         session_id=final_session,
         branch=final_branch,
         revision=final_revision,
@@ -393,6 +406,68 @@ def save_checkpoint(checkpoint_path: Path | str, checkpoint: RunCheckpoint) -> P
     path = Path(checkpoint_path)
     _atomic_write_json(path, checkpoint.to_dict())
     return path
+
+
+def save_checkpoint_if_unclaimed(checkpoint_path: Path | str, checkpoint: RunCheckpoint) -> bool:
+    """Save a checkpoint under lock unless an existing one is claimed or the same turn completed."""
+    path = Path(checkpoint_path)
+    with _checkpoint_lock(path):
+        if path.exists():
+            existing = load_checkpoint(path)
+            if existing.status == "claimed":
+                return False
+            if (
+                existing.status == "completed"
+                and existing.checkpoint_id == checkpoint.checkpoint_id
+            ):
+                return False
+        _atomic_write_json(path, checkpoint.to_dict())
+        return True
+
+
+def complete_saved_checkpoint(
+    checkpoint_path: Path | str,
+    session_id: str,
+    iterations_used: int | None = None,
+    now: str | None = None,
+) -> Optional[RunCheckpoint]:
+    """Mark an unclaimed saved checkpoint completed after normal completion below the limit."""
+    path = Path(checkpoint_path)
+    if not path.exists():
+        return None
+    done_time = (now or _utc_now_iso()).strip()
+    with _checkpoint_lock(path):
+        if not path.exists():
+            return None
+        cp = load_checkpoint(path)
+        if cp.status != "saved":
+            return cp
+        final_iters = max(0, int(iterations_used)) if iterations_used is not None else cp.iterations_used
+        summary = strip_shell_output(
+            f"Session {cp.session_id} completed normally before iteration limit "
+            f"({final_iters}/{cp.max_iterations}).",
+            max_chars=400,
+        )
+        updated = RunCheckpoint(
+            schema_version=cp.schema_version,
+            checkpoint_id=cp.checkpoint_id,
+            session_id=cp.session_id,
+            branch=cp.branch,
+            revision=cp.revision,
+            completed_steps=cp.completed_steps,
+            next_action=cp.next_action,
+            proof_time=done_time,
+            iterations_used=final_iters,
+            max_iterations=cp.max_iterations,
+            status="completed",
+            claimed_by_session=cp.claimed_by_session,
+            claimed_at=cp.claimed_at,
+            completed_by_session=(session_id or cp.session_id).strip(),
+            completed_at=done_time,
+            result_summary=summary,
+        )
+        _atomic_write_json(path, updated.to_dict())
+        return updated
 
 
 def load_checkpoint(checkpoint_path: Path | str) -> RunCheckpoint:
@@ -574,6 +649,7 @@ __all__ = [
     "capture_git_context",
     "claim_resume_checkpoint",
     "complete_resume_checkpoint",
+    "complete_saved_checkpoint",
     "default_checkpoint_dir",
     "default_checkpoint_path",
     "format_concise_resume_result",
@@ -584,6 +660,7 @@ __all__ = [
     "make_checkpoint_id",
     "run_once_from_checkpoint",
     "save_checkpoint",
+    "save_checkpoint_if_unclaimed",
     "should_save_pre_exhaustion_checkpoint",
     "strip_shell_output",
 ]

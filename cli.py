@@ -4668,7 +4668,8 @@ class HermesCLI:
         # Primary provider auth failed — try fallback providers before giving up.
         if runtime is None and _primary_exc is not None:
             from hermes_cli.auth import AuthError
-            if isinstance(_primary_exc, AuthError):
+            # An unknown provider is a config error, not an auth failure: never reroute it.
+            if isinstance(_primary_exc, AuthError) and _primary_exc.code != "invalid_provider":
                 _fb_chain = self._fallback_model if isinstance(self._fallback_model, list) else []
                 for _fb in _fb_chain:
                     _fb_provider = (_fb.get("provider") or "").strip().lower()
